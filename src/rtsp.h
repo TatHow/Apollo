@@ -52,6 +52,10 @@ namespace rtsp_stream {
     uint32_t scale_factor;
     int fold_dpi = 0;  // Windows scaling to set on the virtual display (percent), 0 = leave it
     bool fold_desktop = false;  // stream the physical display without changing its mode
+    // Fold build trackpad-only mode: the client shows no video, so the host's
+    // displays are left exactly as they are (no display device settings, no
+    // virtual display, no scaling) and the session is input only
+    bool fold_trackpad = false;
 
     std::optional<crypto::cipher::gcm_t> rtsp_cipher;
     std::string rtsp_url_scheme;
