@@ -332,9 +332,11 @@ namespace proc {
 
 #ifdef _WIN32
     if (
-      config::video.headless_mode        // Headless mode
-      || launch_session->virtual_display // User requested virtual display
-      || _app.virtual_display            // App is configured to use virtual display
+      (!launch_session->fold_trackpad && (  // Trackpad-only clients leave the displays alone
+        config::video.headless_mode        // Headless mode
+        || launch_session->virtual_display // User requested virtual display
+        || _app.virtual_display            // App is configured to use virtual display
+      ))
       || !video::allow_encoder_probing() // No active display presents
     ) {
       if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
@@ -435,7 +437,9 @@ namespace proc {
       }
     }
 
-    if (this->virtual_display && config::video.output_name.empty()) {
+    if (launch_session->fold_trackpad && !this->virtual_display) {
+      BOOST_LOG(info) << "Trackpad-only client: leaving display settings untouched"sv;
+    } else if (this->virtual_display && config::video.output_name.empty()) {
       // Don't let the display settings target the primary monitor instead
       BOOST_LOG(warning) << "Skipping display device settings: virtual display id unknown"sv;
     } else {

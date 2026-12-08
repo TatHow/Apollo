@@ -469,6 +469,13 @@ namespace nvhttp {
 
     launch_session->input_only = input_only;
 
+    launch_session->fold_trackpad = util::from_view(get_arg(args, "foldTrackpad", "0"));
+    if (launch_session->fold_trackpad) {
+      launch_session->virtual_display = false;
+      launch_session->fold_dpi = 0;
+      launch_session->input_only = true;
+    }
+
     return launch_session;
   }
 
@@ -1285,7 +1292,11 @@ namespace nvhttp {
         }
 
         if (no_active_sessions && !proc::proc.virtual_display) {
-          display_device::configure_display(config::video, *launch_session);
+          if (launch_session->fold_trackpad) {
+            BOOST_LOG(info) << "Trackpad-only client: leaving display settings untouched"sv;
+          } else {
+            display_device::configure_display(config::video, *launch_session);
+          }
           if (video::probe_encoders()) {
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", 503);
@@ -1409,7 +1420,7 @@ namespace nvhttp {
       launch_session->input_only = true;
     }
 
-    if (proc::proc.virtual_display || launch_session->virtual_display) {
+    if (!launch_session->fold_trackpad && (proc::proc.virtual_display || launch_session->virtual_display)) {
       // Fold fork: a client reconnecting with a different resolution (rotation, foldable
       // inner/outer screen, split layout) gets the virtual display resized to match, so the
       // host desktop always has the client's exact resolution.
@@ -1422,8 +1433,12 @@ namespace nvhttp {
       // We want to prepare display only if there are no active sessions
       // and the current session isn't virtual display at the moment.
       // This should be done before probing encoders as it could change the active displays.
-      display_device::configure_display(config::video, *launch_session);
-      proc::apply_fold_desktop_dpi(*launch_session);
+      if (launch_session->fold_trackpad) {
+        BOOST_LOG(info) << "Trackpad-only client: leaving display settings untouched"sv;
+      } else {
+        display_device::configure_display(config::video, *launch_session);
+        proc::apply_fold_desktop_dpi(*launch_session);
+      }
 
       // Probe encoders again before streaming to ensure our chosen
       // encoder matches the active GPU (which could have changed
