@@ -1703,7 +1703,13 @@ namespace proc {
 
     // Virtual Display entry
   #ifdef _WIN32
-    if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
+    // Fold build: list it even while the SudoVDA driver isn't answering (still
+    // loading at boot, or its watchdog tripped). Launching it opens the driver
+    // again; hiding the entry made it vanish from the client until a restart.
+    if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
+      BOOST_LOG(warning) << "Virtual display driver not ready (status "sv << (int) vDisplayDriverStatus << "), listing Virtual Display anyway"sv;
+    }
+    {
       proc::ctx_t ctx;
       ctx.idx = std::to_string(i);
       ctx.uuid = VIRTUAL_DISPLAY_UUID;
