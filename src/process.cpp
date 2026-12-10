@@ -72,6 +72,42 @@ namespace proc {
     return {};
   }
 
+  // The name and id a virtual display is created with. Windows keeps per-display
+  // settings (scaling, window positions) by this id, so a display created again for
+  // the same app and client must get the same one.
+  static void virtual_display_identity(
+    const ctx_t &app,
+    const rtsp_stream::launch_session_t &session,
+    std::string &device_name,
+    std::string &device_uuid_str,
+    uuid_util::uuid_t &device_uuid
+  ) {
+    // uuid_t::parse() takes a non-const string
+    std::string client_uuid_str = session.unique_id;
+    std::string app_uuid_str = app.uuid;
+
+    if (app.use_app_identity) {
+      device_name = app.name;
+      if (app.per_client_app_identity) {
+        device_uuid = uuid_util::uuid_t::parse(client_uuid_str);
+        auto app_uuid = uuid_util::uuid_t::parse(app_uuid_str);
+
+        // Use XOR to mix the two UUIDs
+        device_uuid.b64[0] ^= app_uuid.b64[0];
+        device_uuid.b64[1] ^= app_uuid.b64[1];
+
+        device_uuid_str = device_uuid.string();
+      } else {
+        device_uuid_str = app_uuid_str;
+        device_uuid = uuid_util::uuid_t::parse(app_uuid_str);
+      }
+    } else {
+      device_name = session.device_name;
+      device_uuid_str = client_uuid_str;
+      device_uuid = uuid_util::uuid_t::parse(client_uuid_str);
+    }
+  }
+
   // Scaling is a per-user setting, so act as the signed-in user first, then as ourselves
   template<class F>
   static int as_user_then_self(F &&fn, int expected) {
@@ -353,27 +389,7 @@ namespace proc {
         std::string device_name;
         std::string device_uuid_str;
         uuid_util::uuid_t device_uuid;
-
-        if (_app.use_app_identity) {
-          device_name = _app.name;
-          if (_app.per_client_app_identity) {
-            device_uuid = uuid_util::uuid_t::parse(launch_session->unique_id);
-            auto app_uuid = uuid_util::uuid_t::parse(_app.uuid);
-
-            // Use XOR to mix the two UUIDs
-            device_uuid.b64[0] ^= app_uuid.b64[0];
-            device_uuid.b64[1] ^= app_uuid.b64[1];
-
-            device_uuid_str = device_uuid.string();
-          } else {
-            device_uuid_str = _app.uuid;
-            device_uuid = uuid_util::uuid_t::parse(_app.uuid);
-          }
-        } else {
-          device_name = launch_session->device_name;
-          device_uuid_str = launch_session->unique_id;
-          device_uuid = uuid_util::uuid_t::parse(launch_session->unique_id);
-        }
+        virtual_display_identity(_app, *launch_session, device_name, device_uuid_str, device_uuid);
 
         memcpy(&launch_session->display_guid, &device_uuid, sizeof(GUID));
         _vdisplay_uuid_str = device_uuid_str;
@@ -388,6 +404,10 @@ namespace proc {
         if (config::video.double_refreshrate) {
           target_fps *= 2;
         }
+
+        // Fold build: remember how the PC's own displays are laid out, so trackpad
+        // mode can go back to exactly that (multi-monitor included)
+        VDISPLAY::saveDisplayLayout();
 
         std::wstring vdisplayName = VDISPLAY::createVirtualDisplay(
           device_uuid_str.c_str(),
@@ -676,7 +696,7 @@ namespace proc {
     if (!_launch_session || !launch_session->width || !launch_session->height) {
       return false;
     }
-    if (!virtual_display && !launch_session->virtual_display) {
+    if (!virtual_display && !launch_session->virtual_display && !virtual_display_dropped) {
       return false;
     }
     if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
@@ -714,19 +734,18 @@ namespace proc {
 
     if (!virtual_display) {
       // Fold fork: the app was started on the physical display (for example by an
-      // older client, or before "always use virtual display" was turned on). Create
-      // the virtual display now instead of requiring the app to be quit first.
-      std::string device_name = launch_session->device_name;
-      std::string device_uuid_str = launch_session->unique_id;
-      auto device_uuid = uuid_util::uuid_t::parse(launch_session->unique_id);
-      if (_app.use_app_identity) {
-        device_name = _app.name;
-        device_uuid_str = _app.uuid;
-        device_uuid = uuid_util::uuid_t::parse(_app.uuid);
-      }
+      // older client, or before "always use virtual display" was turned on), or a
+      // trackpad-only client took the virtual display away. Create the virtual
+      // display now instead of requiring the app to be quit first.
+      std::string device_name;
+      std::string device_uuid_str;
+      uuid_util::uuid_t device_uuid;
+      virtual_display_identity(_app, *launch_session, device_name, device_uuid_str, device_uuid);
       memcpy(&_launch_session->display_guid, &device_uuid, sizeof(GUID));
       _vdisplay_uuid_str = device_uuid_str;
       _vdisplay_device_name = device_name;
+
+      VDISPLAY::saveDisplayLayout();
 
       BOOST_LOG(info) << "Resume: creating virtual display at "sv << render_width << 'x' << render_height;
       std::wstring vdisplay_name = VDISPLAY::createVirtualDisplay(
@@ -748,8 +767,19 @@ namespace proc {
         VDISPLAY::changeDisplaySettings2(vdisplay_name.c_str(), render_width, render_height, target_fps, true);
       }
       virtual_display = true;
+      virtual_display_dropped = false;
       display_name = platf::to_utf8(vdisplay_name);
       config::video.output_name = map_new_display_name(display_name);
+      launch_session->virtual_display = true;
+
+      // The same display settings a virtual display made at launch gets (made primary,
+      // other displays switched off, ...), unless a client is streaming the PC's own
+      // display right now
+      if (config::video.output_name.empty()) {
+        BOOST_LOG(warning) << "Skipping display device settings: virtual display id unknown"sv;
+      } else if (rtsp_stream::session_count() == 0) {
+        display_device::configure_display(config::video, *launch_session);
+      }
       display_device::reset_persistence();
     }
 
@@ -806,6 +836,54 @@ namespace proc {
     _launch_session->fps = launch_session->fps;
     launch_session->virtual_display = true;
     launch_session->display_guid = _launch_session->display_guid;
+    return true;
+#else
+    return false;
+#endif
+  }
+
+  bool proc_t::drop_virtual_display() {
+#ifdef _WIN32
+    if (!virtual_display || !_launch_session) {
+      return false;
+    }
+
+    // Only when the PC has a display of its own to go back to (not a headless PC,
+    // where the virtual display is the only one)
+    auto vdisplay_name = platf::from_utf8(display_name);
+    int saved_displays = VDISPLAY::savedDisplayLayoutSize();
+    if (saved_displays == 0 || (saved_displays < 0 && !VDISPLAY::hasOtherActiveDisplay(vdisplay_name.c_str()))) {
+      BOOST_LOG(info) << "Trackpad-only client: keeping the virtual display, the PC has no other display to go back to"sv;
+      return false;
+    }
+
+    BOOST_LOG(info) << "Trackpad-only client: removing virtual display "sv << display_name << ", the app keeps running on the PC's own displays"sv;
+    if (!VDISPLAY::removeVirtualDisplay(_launch_session->display_guid)) {
+      BOOST_LOG(warning) << "Virtual display remove failed, keeping it"sv;
+      return false;
+    }
+
+    if (saved_displays > 0) {
+      // Windows usually brings the previous layout back by itself; this makes sure
+      // a multi-monitor layout comes back exactly as it was
+      if (VDISPLAY::restoreDisplayLayout(vdisplay_name.c_str())) {
+        BOOST_LOG(info) << "Display layout is back to how it was before the virtual display"sv;
+      } else {
+        BOOST_LOG(warning) << "Could not confirm the display layout from before the virtual display is back"sv;
+      }
+    }
+    VDISPLAY::clearSavedDisplayLayout();
+
+    // HDR was changed on the display that is gone, nothing to revert there
+    if (mode_changed_display == display_name) {
+      mode_changed_display.clear();
+    }
+
+    virtual_display = false;
+    virtual_display_dropped = true;
+    display_name.clear();
+    _launch_session->virtual_display = false;
+    config::video.output_name = initial_display;
     return true;
 #else
     return false;
@@ -1056,7 +1134,11 @@ namespace proc {
     mode_changed_display.clear();
     _launch_session.reset();
     virtual_display = false;
+    virtual_display_dropped = false;
     allow_client_commands = false;
+#ifdef _WIN32
+    VDISPLAY::clearSavedDisplayLayout();
+#endif
 
     if (_saved_input_config) {
       config::input = *_saved_input_config;

@@ -115,6 +115,9 @@ namespace proc {
     std::string mode_changed_display;
     bool initial_hdr = false;
     bool virtual_display = false;
+    // Fold build: a trackpad-only client took the virtual display away while the app kept
+    // running. The next client that streams the app gets it back.
+    bool virtual_display_dropped = false;
     bool allow_client_commands = false;
 
     proc_t(
@@ -137,6 +140,15 @@ namespace proc {
      * @return true if the virtual display now matches (or already matched) the requested mode.
      */
     bool resize_virtual_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session);
+
+    /**
+     * @brief Fold build: remove the running app's virtual display while the app keeps running,
+     *        and put the PC's own displays back the way they were before it (multi-monitor
+     *        layouts included). Used for trackpad-only clients, which need no video.
+     * @details Keeps the virtual display when the PC has no other display to go back to.
+     * @return true if the virtual display was removed.
+     */
+    bool drop_virtual_display();
 
     /**
      * @return `_app_id` if a process is running, otherwise returns `0`

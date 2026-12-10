@@ -7,6 +7,7 @@
 #include <thread>
 #include <algorithm>
 #include <cstdlib>
+#include <mutex>
 #include <string_view>
 
 #include <wrl/client.h>
@@ -669,6 +670,194 @@ bool setDisplayHDRByName(const wchar_t* displayName, bool enableAdvancedColor) {
 	return setDisplayHDR(adapterId, targetId, enableAdvancedColor);
 }
 
+// Fold build: the layout of the PC's own displays from before a virtual display
+// was added, so it can be put back when the virtual display goes away while the
+// app keeps running (trackpad mode). Windows normally switches back to the layout
+// it remembers for the remaining displays, but not always (a display left off, or
+// another display made primary), which breaks multi-monitor setups.
+namespace {
+	struct display_layout_t {
+		std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+		std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+	};
+
+	std::mutex layoutMutex;
+	bool hasSavedLayout = false;
+	display_layout_t savedLayout;
+
+	// The SudoVDA adapter (all virtual displays are on it), and when we last removed one
+	bool knowsVirtualAdapter = false;
+	LUID virtualAdapter {};
+	bool removedVirtualDisplay = false;
+	ULONGLONG lastRemovalTick = 0;
+
+	bool queryDisplayLayout(display_layout_t &layout) {
+		for (int attempt = 0; attempt < 3; attempt++) {
+			UINT32 pathCount = 0;
+			UINT32 modeCount = 0;
+			if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) {
+				return false;
+			}
+			if (pathCount == 0) {
+				// No display is on
+				layout.paths.clear();
+				layout.modes.clear();
+				return true;
+			}
+			std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+			std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+			LONG result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr);
+			if (result == ERROR_INSUFFICIENT_BUFFER) {
+				// The layout changed in between, ask again
+				continue;
+			}
+			if (result != ERROR_SUCCESS) {
+				return false;
+			}
+			paths.resize(pathCount);
+			modes.resize(modeCount);
+			layout.paths = std::move(paths);
+			layout.modes = std::move(modes);
+			return true;
+		}
+		return false;
+	}
+
+	bool sameAdapter(const LUID &a, const LUID &b) {
+		return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+	}
+
+	// Where on the desktop a path's display sits, and its size
+	const DISPLAYCONFIG_SOURCE_MODE* sourceModeOf(const display_layout_t &layout, const DISPLAYCONFIG_PATH_INFO &path) {
+		for (const auto &mode : layout.modes) {
+			if (
+				mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE &&
+				sameAdapter(mode.adapterId, path.sourceInfo.adapterId) &&
+				mode.id == path.sourceInfo.id
+			) {
+				return &mode.sourceMode;
+			}
+		}
+		return nullptr;
+	}
+
+	std::wstring sourceNameOf(const DISPLAYCONFIG_PATH_INFO &path) {
+		DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
+		sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+		sourceName.header.size = sizeof(sourceName);
+		sourceName.header.adapterId = path.sourceInfo.adapterId;
+		sourceName.header.id = path.sourceInfo.id;
+		if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS) {
+			return std::wstring();
+		}
+		return std::wstring(sourceName.viewGdiDeviceName);
+	}
+
+	bool layoutHasDisplay(const display_layout_t &layout, const wchar_t* displayName) {
+		for (const auto &path : layout.paths) {
+			if (sourceNameOf(path) == displayName) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool layoutUsesAdapter(const display_layout_t &layout, const LUID &adapter) {
+		for (const auto &path : layout.paths) {
+			if (sameAdapter(path.targetInfo.adapterId, adapter) || sameAdapter(path.sourceInfo.adapterId, adapter)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// The same displays are on, at the same place and size on the desktop
+	bool sameLayout(const display_layout_t &a, const display_layout_t &b) {
+		if (a.paths.size() != b.paths.size()) {
+			return false;
+		}
+		for (const auto &path : a.paths) {
+			const DISPLAYCONFIG_PATH_INFO* match = nullptr;
+			for (const auto &other : b.paths) {
+				if (sameAdapter(other.targetInfo.adapterId, path.targetInfo.adapterId) && other.targetInfo.id == path.targetInfo.id) {
+					match = &other;
+					break;
+				}
+			}
+			if (match == nullptr) {
+				return false;
+			}
+			const DISPLAYCONFIG_SOURCE_MODE* mode = sourceModeOf(a, path);
+			const DISPLAYCONFIG_SOURCE_MODE* otherMode = sourceModeOf(b, *match);
+			if (mode == nullptr || otherMode == nullptr) {
+				if (mode != otherMode) {
+					return false;
+				}
+				continue;
+			}
+			if (
+				mode->position.x != otherMode->position.x ||
+				mode->position.y != otherMode->position.y ||
+				mode->width != otherMode->width ||
+				mode->height != otherMode->height
+			) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// Poll the layout until a display is gone (stillThere returns false) and the
+	// layout has stayed the same for a moment, or until it matches `target`.
+	// Returns false if the display was still there when time ran out.
+	template<class F>
+	bool waitForLayout(display_layout_t &layout, F stillThere, const display_layout_t* target, ULONGLONG timeoutMs) {
+		const ULONGLONG start = GetTickCount64();
+		display_layout_t current;
+		display_layout_t previous;
+		bool havePrevious = false;
+		bool gone = false;
+		ULONGLONG stableSince = 0;
+		while (GetTickCount64() - start < timeoutMs) {
+			Sleep(150);
+			if (!queryDisplayLayout(current)) {
+				havePrevious = false;
+				continue;
+			}
+			if (stillThere(current)) {
+				gone = false;
+				havePrevious = false;
+				continue;
+			}
+			gone = true;
+			layout = current;
+			if (target != nullptr && sameLayout(current, *target)) {
+				return true;
+			}
+			if (havePrevious && sameLayout(current, previous)) {
+				if (GetTickCount64() - stableSince >= 600) {
+					return true;
+				}
+			} else {
+				previous = current;
+				havePrevious = true;
+				stableSince = GetTickCount64();
+			}
+		}
+		return gone;
+	}
+
+	LONG applyLayout(display_layout_t layout) {
+		const UINT32 flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE;
+		LONG result = SetDisplayConfig((UINT32) layout.paths.size(), layout.paths.data(), (UINT32) layout.modes.size(), layout.modes.data(), flags);
+		if (result != ERROR_SUCCESS) {
+			printf("[SUDOVDA] Restoring the display layout returned %ld, trying again with adjustments allowed\n", result);
+			result = SetDisplayConfig((UINT32) layout.paths.size(), layout.paths.data(), (UINT32) layout.modes.size(), layout.modes.data(), flags | SDC_ALLOW_CHANGES);
+		}
+		return result;
+	}
+}
+
 void closeVDisplayDevice() {
 	if (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
 		return;
@@ -791,6 +980,12 @@ std::wstring createVirtualDisplay(
 		return std::wstring();
 	}
 
+	{
+		std::lock_guard<std::mutex> lock(layoutMutex);
+		virtualAdapter = output.AdapterLuid;
+		knowsVirtualAdapter = true;
+	}
+
 	uint32_t retryInterval = 20;
 	wchar_t deviceName[CCHDEVICENAME]{};
 	bool extended = false;
@@ -827,10 +1022,126 @@ bool removeVirtualDisplay(const GUID& guid) {
 
 	if (RemoveVirtualDisplay(SUDOVDA_DRIVER_HANDLE, guid)) {
 		printf("[SUDOVDA] Virtual display removed successfully.\n");
+		std::lock_guard<std::mutex> lock(layoutMutex);
+		removedVirtualDisplay = true;
+		lastRemovalTick = GetTickCount64();
 		return true;
 	} else {
 		return false;
 	}
+}
+
+bool saveDisplayLayout() {
+	display_layout_t layout;
+	if (!queryDisplayLayout(layout)) {
+		printf("[SUDOVDA] Could not read the display layout\n");
+		clearSavedDisplayLayout();
+		return false;
+	}
+
+	bool justRemoved = false;
+	LUID adapter {};
+	{
+		std::lock_guard<std::mutex> lock(layoutMutex);
+		justRemoved = knowsVirtualAdapter && removedVirtualDisplay && GetTickCount64() - lastRemovalTick < 5000;
+		adapter = virtualAdapter;
+	}
+
+	if (justRemoved && layoutUsesAdapter(layout, adapter)) {
+		// A virtual display removed a moment ago (the previous app) is still on, and the
+		// other displays may still be arranged around it. Let Windows finish first.
+		printf("[SUDOVDA] Waiting for the previous virtual display to go away\n");
+		if (!waitForLayout(layout, [&adapter](const display_layout_t &current) { return layoutUsesAdapter(current, adapter); }, nullptr, 3000)) {
+			printf("[SUDOVDA] Previous virtual display still on, not saving the display layout\n");
+			clearSavedDisplayLayout();
+			return false;
+		}
+	}
+
+	std::lock_guard<std::mutex> lock(layoutMutex);
+	savedLayout = std::move(layout);
+	hasSavedLayout = true;
+	printf("[SUDOVDA] Saved the display layout (%u displays on)\n", (unsigned) savedLayout.paths.size());
+	return true;
+}
+
+int savedDisplayLayoutSize() {
+	std::lock_guard<std::mutex> lock(layoutMutex);
+	return hasSavedLayout ? (int) savedLayout.paths.size() : -1;
+}
+
+void clearSavedDisplayLayout() {
+	std::lock_guard<std::mutex> lock(layoutMutex);
+	hasSavedLayout = false;
+	savedLayout = display_layout_t {};
+}
+
+bool hasOtherActiveDisplay(const wchar_t* displayName) {
+	display_layout_t layout;
+	if (!queryDisplayLayout(layout)) {
+		return false;
+	}
+	for (const auto &path : layout.paths) {
+		std::wstring name = sourceNameOf(path);
+		if (!name.empty() && name != displayName) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool restoreDisplayLayout(const wchar_t* removedDisplayName) {
+	display_layout_t saved;
+	LUID adapter {};
+	bool knowsAdapter = false;
+	{
+		std::lock_guard<std::mutex> lock(layoutMutex);
+		if (!hasSavedLayout || savedLayout.paths.empty()) {
+			return false;
+		}
+		saved = savedLayout;
+		adapter = virtualAdapter;
+		knowsAdapter = knowsVirtualAdapter;
+	}
+
+	if (knowsAdapter && layoutUsesAdapter(saved, adapter)) {
+		// Saved while another virtual display was on: putting it back would fail
+		printf("[SUDOVDA] Saved display layout includes a virtual display, not restoring it\n");
+		return false;
+	}
+
+	// Windows rearranges the remaining displays by itself once the removed one is gone.
+	// Wait for that to finish, then step in only if the result isn't what was there before.
+	display_layout_t current;
+	auto removedStillOn = [removedDisplayName](const display_layout_t &layout) {
+		return removedDisplayName != nullptr && removedDisplayName[0] != L'\0' && layoutHasDisplay(layout, removedDisplayName);
+	};
+	if (!waitForLayout(current, removedStillOn, &saved, 4000)) {
+		printf("[SUDOVDA] Virtual display still on, not restoring the display layout\n");
+		return false;
+	}
+	if (sameLayout(current, saved)) {
+		printf("[SUDOVDA] Display layout is back to how it was before the virtual display\n");
+		return true;
+	}
+
+	printf("[SUDOVDA] Putting back the display layout from before the virtual display (%u displays)\n", (unsigned) saved.paths.size());
+	LONG result = applyLayout(saved);
+	if (result != ERROR_SUCCESS) {
+		printf("[SUDOVDA] Restoring the display layout failed: %ld\n", result);
+		return false;
+	}
+
+	// Give the layout a moment to take effect before the displays are used
+	for (int i = 0; i < 10; i++) {
+		Sleep(150);
+		if (queryDisplayLayout(current) && sameLayout(current, saved)) {
+			printf("[SUDOVDA] Display layout restored\n");
+			return true;
+		}
+	}
+	printf("[SUDOVDA] Display layout applied, but Windows reports a different one\n");
+	return false;
 }
 
 // START ISOLATED DISPLAY METHODS
