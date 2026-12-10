@@ -49,5 +49,19 @@ namespace VDISPLAY {
 	);
 	bool removeVirtualDisplay(const GUID& guid);
 
+	// Fold build: the layout of the PC's own displays (which are on, where they sit,
+	// their size) from before a virtual display was added, so it can be put back when
+	// the virtual display goes away while the app keeps running (trackpad mode).
+	// Remember the active layout. Call right before adding a virtual display.
+	bool saveDisplayLayout();
+	// Displays that were on in the remembered layout, or -1 if none is remembered
+	int savedDisplayLayoutSize();
+	// Wait for a removed display to leave the layout and for Windows to settle, then put
+	// the remembered layout back if Windows didn't. True if the layout now matches it.
+	bool restoreDisplayLayout(const wchar_t* removedDisplayName);
+	void clearSavedDisplayLayout();
+	// Whether a display other than this one is on
+	bool hasOtherActiveDisplay(const wchar_t* displayName);
+
 	std::vector<std::wstring> matchDisplay(std::wstring sMatch);
 }

@@ -6,9 +6,11 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <string>
+#include <thread>
 #include <utility>
 #include <string>
 
@@ -1157,6 +1159,33 @@ namespace nvhttp {
 
   }
 
+  /**
+   * @brief Fold build: a client that just left a stream can still be counted as streaming
+   *        for a moment. Give that session a little time to end before deciding on the displays.
+   */
+  static void wait_for_sessions_to_end(std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (rtsp_stream::session_count() > 0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(100ms);
+    }
+  }
+
+  /**
+   * @brief Fold build: trackpad-only clients need no video, so the running app's virtual
+   *        display is taken away (the app keeps running) and the PC's own displays come back
+   *        the way they were before it. Not while another client is streaming it.
+   */
+  static void drop_virtual_display_for_trackpad(const rtsp_stream::launch_session_t &launch_session, bool no_active_sessions) {
+    if (!launch_session.fold_trackpad || !proc::proc.virtual_display) {
+      return;
+    }
+    if (!no_active_sessions) {
+      BOOST_LOG(info) << "Trackpad-only client: another client is streaming the virtual display, keeping it"sv;
+      return;
+    }
+    proc::proc.drop_virtual_display();
+  }
+
   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
@@ -1260,6 +1289,9 @@ namespace nvhttp {
       return;
     }
 
+    if (launch_session->fold_trackpad && proc::proc.virtual_display) {
+      wait_for_sessions_to_end(2s);
+    }
     bool no_active_sessions = rtsp_stream::session_count() == 0;
 
     if (is_input_only) {
@@ -1289,6 +1321,13 @@ namespace nvhttp {
 
         if (current_appid == proc::input_only_app_id) {
           launch_session->input_only = true;
+        }
+
+        if (launch_session->fold_trackpad) {
+          drop_virtual_display_for_trackpad(*launch_session, no_active_sessions);
+        } else if (proc::proc.virtual_display_dropped) {
+          // Fold build: bring back the virtual display a trackpad-only client took away
+          proc::proc.resize_virtual_display(launch_session);
         }
 
         if (no_active_sessions && !proc::proc.virtual_display) {
@@ -1402,6 +1441,12 @@ namespace nvhttp {
       return;
     }
 
+    // Fold build: a trackpad-only client takes the virtual display away (below), which
+    // needs the session it may have just left to be over
+    if (util::from_view(get_arg(args, "foldTrackpad", "0")) && proc::proc.virtual_display) {
+      wait_for_sessions_to_end(2s);
+    }
+
     // Newer Moonlight clients send localAudioPlayMode on /resume too,
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
@@ -1420,7 +1465,9 @@ namespace nvhttp {
       launch_session->input_only = true;
     }
 
-    if (!launch_session->fold_trackpad && (proc::proc.virtual_display || launch_session->virtual_display)) {
+    drop_virtual_display_for_trackpad(*launch_session, no_active_sessions);
+
+    if (!launch_session->fold_trackpad && (proc::proc.virtual_display || proc::proc.virtual_display_dropped || launch_session->virtual_display)) {
       // Fold fork: a client reconnecting with a different resolution (rotation, foldable
       // inner/outer screen, split layout) gets the virtual display resized to match, so the
       // host desktop always has the client's exact resolution.
