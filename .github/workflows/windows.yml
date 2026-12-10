@@ -163,7 +163,7 @@ jobs:
 
       # Rolling pre-release so the latest installer has a direct download link
       - name: Publish pre-release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/fold'
+        if: github.ref == 'refs/heads/fold'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
